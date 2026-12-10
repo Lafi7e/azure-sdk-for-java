@@ -15,25 +15,28 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 
 /**
- * Opens an online or offline voice session using the same client-side tool handlers.
+ * Opens an online, offline, or automatic hybrid voice session using the same client-side tool handlers.
  * The application supplies the offline engines and owns audio capture and playback.
  */
-public final class HybridVoiceAgentClient {
+public final class HybridVoiceAgentClient implements AutoCloseable {
     private static final ClientLogger LOGGER = new ClientLogger(HybridVoiceAgentClient.class);
 
-    /** Selects the engine when opening a session. */
+    /** Selects the engine strategy when opening a session. */
     public enum Mode {
-        /** Use a named Foundry voice agent. */
+        /** Use a named Foundry voice agent only. */
         ONLINE,
-        /** Use the installed local speech and intent engines. */
-        OFFLINE
+        /** Use the installed local speech and intent engines only. */
+        OFFLINE,
+        /** Use Foundry online when connected, failing over automatically to offline with a bounded handoff record. */
+        HYBRID
     }
 
     /** Implements local speech recognition, action selection, and synthesis. */
-    public interface OfflineEngine {
+    public interface OfflineEngine extends AutoCloseable {
         /**
          * Recognizes one complete recording.
          *
@@ -52,12 +55,53 @@ public final class HybridVoiceAgentClient {
         ToolCall selectTool(String transcript, List<VoiceAgentFunctionTool> tools);
 
         /**
+         * Selects an action from the registered schemas using bounded handoff context from earlier turns.
+         *
+         * @param transcript The recognized text.
+         * @param tools Available action schemas.
+         * @param handoffContext Bounded summary of recent verified outcomes and turns, or empty when unavailable.
+         * @return A requested action, or null when the request is unsupported.
+         */
+        default ToolCall selectTool(String transcript, List<VoiceAgentFunctionTool> tools, String handoffContext) {
+            return selectTool(transcript, tools);
+        }
+
+        /**
+         * Selects an action from the registered schemas using structured bounded handoff context from earlier turns.
+         *
+         * @param transcript The recognized text.
+         * @param tools Available action schemas.
+         * @param handoff Structured bounded handoff context from earlier turns.
+         * @return A requested action, or null when the request is unsupported.
+         */
+        default ToolCall selectTool(String transcript, List<VoiceAgentFunctionTool> tools, HandoffContext handoff) {
+            return selectTool(transcript, tools, handoff == null ? "" : handoff.getSummary());
+        }
+
+        /**
+         * Formats a verified tool outcome into reply text for local speech synthesis.
+         *
+         * @param transcript The recognized user input for this turn.
+         * @param toolName The executed tool name, or null when no tool matched.
+         * @param result The verified tool result, or null when the request is unsupported offline.
+         * @return Reply text derived from the verified outcome.
+         */
+        default String formatReply(String transcript, String toolName, ToolResult result) {
+            return result == null ? "That request is unavailable offline." : result.getReply();
+        }
+
+        /**
          * Synthesizes the reply.
          *
          * @param text The reply based on the tool outcome.
          * @return 24 kHz mono PCM16 little-endian samples.
          */
         BinaryData synthesize(String text);
+
+        /** Releases resources held by this offline engine. */
+        @Override
+        default void close() {
+        }
     }
 
     /** A model's proposed action. */
@@ -74,6 +118,24 @@ public final class HybridVoiceAgentClient {
         public ToolCall(String name, BinaryData arguments) {
             this.name = Objects.requireNonNull(name, "'name' cannot be null.");
             this.arguments = Objects.requireNonNull(arguments, "'arguments' cannot be null.");
+        }
+
+        /**
+         * Gets the proposed function name.
+         *
+         * @return Function name.
+         */
+        public String getName() {
+            return name;
+        }
+
+        /**
+         * Gets the proposed JSON arguments.
+         *
+         * @return JSON arguments.
+         */
+        public BinaryData getArguments() {
+            return arguments;
         }
     }
 
@@ -92,9 +154,27 @@ public final class HybridVoiceAgentClient {
             this.output = Objects.requireNonNull(output, "'output' cannot be null.");
             this.reply = Objects.requireNonNull(reply, "'reply' cannot be null.");
         }
+
+        /**
+         * Gets the structured JSON result.
+         *
+         * @return Structured JSON result.
+         */
+        public BinaryData getOutput() {
+            return output;
+        }
+
+        /**
+         * Gets the reply text for offline synthesis.
+         *
+         * @return Reply text.
+         */
+        public String getReply() {
+            return reply;
+        }
     }
 
-    /** Observes the same turn events in either mode, on the thread running the turn. */
+    /** Observes the same turn events in any mode, on the thread running the turn. */
     public interface TurnListener {
         /**
          * Receives recognized input or reply text.
@@ -113,47 +193,75 @@ public final class HybridVoiceAgentClient {
          */
         default void onToolResult(String name, BinaryData output) {
         }
+
+        /**
+         * Receives notification when the active execution route changes or failover occurs.
+         *
+         * @param activeMode The engine handling the turn ({@link Mode#ONLINE} or {@link Mode#OFFLINE}).
+         * @param reason Short human-readable explanation of the route change.
+         */
+        default void onRouteChanged(Mode activeMode, String reason) {
+        }
     }
 
-    private final VoiceAgentsWebSocketClient online;
-    private final String agentName;
+    private final Function<BiFunction<ToolCall, TurnListener, ToolResult>, CloudTurnChannel> cloudFactory;
     private final OfflineEngine offline;
     private final List<VoiceAgentFunctionTool> tools;
     private final Map<String, Function<BinaryData, ToolResult>> handlers;
 
     private HybridVoiceAgentClient(Builder builder) {
-        this.online = builder.online;
-        this.agentName = builder.agentName;
+        this.cloudFactory = builder.cloudFactory != null
+            ? builder.cloudFactory
+            : builder.online == null ? null : createCloudFactory(builder.online, builder.agentName);
         this.offline = builder.offline;
         this.tools = Collections.unmodifiableList(new ArrayList<>(builder.tools));
         this.handlers = Collections.unmodifiableMap(new LinkedHashMap<>(builder.handlers));
     }
 
+    private static Function<BiFunction<ToolCall, TurnListener, ToolResult>, CloudTurnChannel>
+        createCloudFactory(VoiceAgentsWebSocketClient online, String agentName) {
+        return dispatch -> {
+            VoiceAgentWebSocketConnectionOptions options
+                = new VoiceAgentWebSocketConnectionOptions().setHandshakeTimeout(Duration.ofSeconds(30))
+                    .setStoreEnabled(false);
+            return new CloudVoiceTurns(online.openWebSocketSession(agentName, options), dispatch);
+        };
+    }
+
     /**
      * Opens a session in the specified mode.
      *
-     * @param mode Selected engine.
+     * @param mode Selected engine strategy.
      * @return The session, which the caller must close.
-     * @throws IllegalStateException If the selected engine was not configured.
+     * @throws IllegalStateException If the selected engine strategy is not configured.
      */
     public HybridVoiceAgentSession openSession(Mode mode) {
         Objects.requireNonNull(mode, "'mode' cannot be null.");
         if (mode == Mode.OFFLINE && offline != null) {
-            return new HybridVoiceAgentSession(null, offline, tools, handlers);
+            return new HybridVoiceAgentSession(Mode.OFFLINE, null, offline, tools, handlers);
         }
-        if (mode == Mode.ONLINE && online != null) {
-            VoiceAgentWebSocketConnectionOptions options
-                = new VoiceAgentWebSocketConnectionOptions().setHandshakeTimeout(Duration.ofSeconds(15))
-                    .setStoreEnabled(false);
-            return new HybridVoiceAgentSession(online.openWebSocketSession(agentName, options), null, tools, handlers);
+        if (mode == Mode.ONLINE && cloudFactory != null) {
+            return new HybridVoiceAgentSession(Mode.ONLINE, cloudFactory, null, tools, handlers);
+        }
+        if (mode == Mode.HYBRID && cloudFactory != null && offline != null) {
+            return new HybridVoiceAgentSession(Mode.HYBRID, cloudFactory, offline, tools, handlers);
         }
         throw LOGGER.logExceptionAsError(new IllegalStateException("The selected voice engine is not configured."));
+    }
+
+    /** Closes the configured offline engine, if any, releasing its resources. */
+    @Override
+    public void close() {
+        if (offline != null) {
+            offline.close();
+        }
     }
 
     /** Configures a hybrid client and its shared tool registry. */
     public static final class Builder {
         private VoiceAgentsWebSocketClient online;
         private String agentName;
+        private Function<BiFunction<ToolCall, TurnListener, ToolResult>, CloudTurnChannel> cloudFactory;
         private OfflineEngine offline;
         private final List<VoiceAgentFunctionTool> tools = new ArrayList<>();
         private final Map<String, Function<BinaryData, ToolResult>> handlers = new LinkedHashMap<>();
@@ -172,6 +280,14 @@ public final class HybridVoiceAgentClient {
         public Builder online(VoiceAgentsWebSocketClient client, String agentName) {
             this.online = Objects.requireNonNull(client, "'client' cannot be null.");
             this.agentName = Objects.requireNonNull(agentName, "'agentName' cannot be null.");
+            this.cloudFactory = null;
+            return this;
+        }
+
+        Builder onlineFactory(Function<BiFunction<ToolCall, TurnListener, ToolResult>, CloudTurnChannel> factory) {
+            this.cloudFactory = Objects.requireNonNull(factory, "'factory' cannot be null.");
+            this.online = null;
+            this.agentName = null;
             return this;
         }
 
@@ -187,7 +303,7 @@ public final class HybridVoiceAgentClient {
         }
 
         /**
-         * Registers a tool once for both engines. The handler validates arguments and applies local policy.
+         * Registers a tool once for all modes. The handler validates arguments and applies local policy.
          *
          * @param tool Definition also provisioned on the named Foundry agent.
          * @param handler Function that executes the tool and returns a verified result.
@@ -211,7 +327,7 @@ public final class HybridVoiceAgentClient {
          * @throws IllegalStateException If neither engine was configured.
          */
         public HybridVoiceAgentClient buildClient() {
-            if (online == null && offline == null) {
+            if (online == null && cloudFactory == null && offline == null) {
                 throw LOGGER.logExceptionAsError(new IllegalStateException("Configure at least one voice engine."));
             }
             return new HybridVoiceAgentClient(this);

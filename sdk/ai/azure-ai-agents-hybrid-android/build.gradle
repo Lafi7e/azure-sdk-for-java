@@ -1,0 +1,33 @@
+plugins {
+    id 'com.android.library' version '8.5.2'
+}
+
+group = 'com.azure'
+version = '2.11.0-beta.1'
+
+android {
+    namespace 'com.azure.ai.agents.hybrid.android'
+    compileSdk 34
+
+    defaultConfig {
+        minSdk 26
+        consumerProguardFiles 'consumer-rules.pro'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+
+    packaging {
+        resources {
+            excludes += ['META-INF/INDEX.LIST', 'META-INF/io.netty.versions.properties']
+        }
+    }
+}
+
+dependencies {
+    api 'com.azure:azure-ai-agents:2.11.0-beta.1'
+    compileOnly 'com.microsoft.cognitiveservices.speech:client-sdk-embedded:1.49.1@aar'
+}
+
