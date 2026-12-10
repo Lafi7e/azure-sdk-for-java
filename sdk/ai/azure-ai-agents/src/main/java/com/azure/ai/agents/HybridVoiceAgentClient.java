@@ -17,6 +17,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.function.BiFunction;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * Opens an online, offline, or automatic hybrid voice session using the same client-side tool handlers.
@@ -202,10 +203,27 @@ public final class HybridVoiceAgentClient implements AutoCloseable {
          */
         default void onRouteChanged(Mode activeMode, String reason) {
         }
+
+        /**
+         * Receives notification when the client-side voice activity detector detects speech onset during streaming
+         * audio input ({@link HybridVoiceAgentSession#appendAudio(BinaryData, TurnListener)}). Applications may stop
+         * any active speaker playback here for local barge-in.
+         */
+        default void onSpeechStarted() {
+        }
+
+        /**
+         * Receives notification when the client-side voice activity detector detects end-of-utterance and submits
+         * the buffered recording to the active voice engine.
+         */
+        default void onSpeechEnded() {
+        }
     }
 
     private final Function<BiFunction<ToolCall, TurnListener, ToolResult>, CloudTurnChannel> cloudFactory;
     private final OfflineEngine offline;
+    private final LocalVoiceActivityDetector sharedVad;
+    private final Supplier<LocalVoiceActivityDetector> vadFactory;
     private final List<VoiceAgentFunctionTool> tools;
     private final Map<String, Function<BinaryData, ToolResult>> handlers;
 
@@ -214,6 +232,10 @@ public final class HybridVoiceAgentClient implements AutoCloseable {
             ? builder.cloudFactory
             : builder.online == null ? null : createCloudFactory(builder.online, builder.agentName);
         this.offline = builder.offline;
+        this.sharedVad = builder.sharedVad;
+        this.vadFactory = builder.sharedVad != null
+            ? null
+            : builder.vadFactory != null ? builder.vadFactory : AdaptiveEnergyVoiceActivityDetector::new;
         this.tools = Collections.unmodifiableList(new ArrayList<>(builder.tools));
         this.handlers = Collections.unmodifiableMap(new LinkedHashMap<>(builder.handlers));
     }
@@ -238,22 +260,57 @@ public final class HybridVoiceAgentClient implements AutoCloseable {
     public HybridVoiceAgentSession openSession(Mode mode) {
         Objects.requireNonNull(mode, "'mode' cannot be null.");
         if (mode == Mode.OFFLINE && offline != null) {
-            return new HybridVoiceAgentSession(Mode.OFFLINE, null, offline, tools, handlers);
+            return openSessionWithVad(Mode.OFFLINE, null, offline);
         }
         if (mode == Mode.ONLINE && cloudFactory != null) {
-            return new HybridVoiceAgentSession(Mode.ONLINE, cloudFactory, null, tools, handlers);
+            return openSessionWithVad(Mode.ONLINE, cloudFactory, null);
         }
         if (mode == Mode.HYBRID && cloudFactory != null && offline != null) {
-            return new HybridVoiceAgentSession(Mode.HYBRID, cloudFactory, offline, tools, handlers);
+            return openSessionWithVad(Mode.HYBRID, cloudFactory, offline);
         }
         throw LOGGER.logExceptionAsError(new IllegalStateException("The selected voice engine is not configured."));
     }
 
-    /** Closes the configured offline engine, if any, releasing its resources. */
+    private HybridVoiceAgentSession openSessionWithVad(Mode mode,
+        Function<BiFunction<ToolCall, TurnListener, ToolResult>, CloudTurnChannel> channelFactory,
+        OfflineEngine localEngine) {
+        LocalVoiceActivityDetector detector;
+        boolean ownsDetector;
+        if (sharedVad != null) {
+            sharedVad.reset();
+            detector = sharedVad;
+            ownsDetector = false;
+        } else {
+            detector = Objects.requireNonNull(vadFactory.get(), "'vadFactory' returned null.");
+            ownsDetector = true;
+        }
+        return new HybridVoiceAgentSession(mode, channelFactory, localEngine, tools, handlers, detector, ownsDetector);
+    }
+
+    /** Closes the configured offline engine and shared voice activity detector, if any. */
     @Override
     public void close() {
+        RuntimeException failure = null;
         if (offline != null) {
-            offline.close();
+            try {
+                offline.close();
+            } catch (RuntimeException error) {
+                failure = error;
+            }
+        }
+        if (sharedVad != null) {
+            try {
+                sharedVad.close();
+            } catch (RuntimeException error) {
+                if (failure == null) {
+                    failure = error;
+                } else {
+                    failure.addSuppressed(error);
+                }
+            }
+        }
+        if (failure != null) {
+            throw LOGGER.logExceptionAsError(failure);
         }
     }
 
@@ -263,6 +320,8 @@ public final class HybridVoiceAgentClient implements AutoCloseable {
         private String agentName;
         private Function<BiFunction<ToolCall, TurnListener, ToolResult>, CloudTurnChannel> cloudFactory;
         private OfflineEngine offline;
+        private LocalVoiceActivityDetector sharedVad;
+        private Supplier<LocalVoiceActivityDetector> vadFactory;
         private final List<VoiceAgentFunctionTool> tools = new ArrayList<>();
         private final Map<String, Function<BinaryData, ToolResult>> handlers = new LinkedHashMap<>();
 
@@ -299,6 +358,34 @@ public final class HybridVoiceAgentClient implements AutoCloseable {
          */
         public Builder offline(OfflineEngine engine) {
             this.offline = Objects.requireNonNull(engine, "'engine' cannot be null.");
+            return this;
+        }
+
+        /**
+         * Configures a custom client-side voice activity detector (such as a neural VAD or OEM audio DSP adapter)
+         * for hands-free streaming audio in {@link HybridVoiceAgentSession#appendAudio(BinaryData, TurnListener)}.
+         * When omitted, the SDK uses {@link AdaptiveEnergyVoiceActivityDetector} by default.
+         *
+         * @param detector Custom voice activity detector instance (reset on each session open and closed with the
+         * client).
+         * @return This builder.
+         */
+        public Builder voiceActivityDetector(LocalVoiceActivityDetector detector) {
+            this.sharedVad = Objects.requireNonNull(detector, "'detector' cannot be null.");
+            this.vadFactory = null;
+            return this;
+        }
+
+        /**
+         * Configures a factory creating an independent {@link LocalVoiceActivityDetector} per opened session.
+         * When omitted, the SDK creates a fresh {@link AdaptiveEnergyVoiceActivityDetector} per session.
+         *
+         * @param detectorFactory Factory producing a voice activity detector for each opened session.
+         * @return This builder.
+         */
+        public Builder voiceActivityDetector(Supplier<LocalVoiceActivityDetector> detectorFactory) {
+            this.vadFactory = Objects.requireNonNull(detectorFactory, "'detectorFactory' cannot be null.");
+            this.sharedVad = null;
             return this;
         }
 

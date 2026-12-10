@@ -13,6 +13,7 @@ import com.azure.ai.agents.HybridVoiceAgentSession;
 import com.azure.ai.agents.LocalIntentModel;
 import com.azure.ai.agents.LocalModelManifest;
 import com.azure.ai.agents.LocalReplyFormatter;
+import com.azure.ai.agents.LocalVoiceActivityDetector;
 import com.azure.ai.agents.OpenAiCompatibleLocalIntentModel;
 import com.azure.ai.agents.VoiceAgentsWebSocketClient;
 import com.azure.ai.agents.models.VoiceAgentFunctionTool;
@@ -30,6 +31,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
  * Android-first facade over {@link HybridVoiceAgentClient} that handles {@code ApplicationContext} safety,
@@ -147,6 +149,8 @@ public final class AndroidHybridVoiceAgent implements AutoCloseable {
         private Function<LocalModelManifest, LocalIntentModel> intentModelFactory;
         private LocalReplyFormatter replyFormatter;
         private Function<String, String> ttsLocaleSelector;
+        private LocalVoiceActivityDetector sharedVad;
+        private Supplier<LocalVoiceActivityDetector> vadFactory;
         private final List<RegisteredTool> tools = new ArrayList<>();
         private boolean monitorConnectivity = true;
         private Duration connectivityDebounce = DEFAULT_CONNECTIVITY_DEBOUNCE;
@@ -265,6 +269,33 @@ public final class AndroidHybridVoiceAgent implements AutoCloseable {
         }
 
         /**
+         * Configures a custom client-side {@link LocalVoiceActivityDetector} (for example a neural VAD or OEM audio
+         * DSP adapter) for hands-free streaming audio in {@link HybridVoiceAgentSession#appendAudio}. When omitted,
+         * the core SDK provides {@link com.azure.ai.agents.AdaptiveEnergyVoiceActivityDetector} as a built-in default.
+         *
+         * @param detector Custom voice activity detector instance.
+         * @return This builder.
+         */
+        public Builder voiceActivityDetector(LocalVoiceActivityDetector detector) {
+            this.sharedVad = Objects.requireNonNull(detector, "'detector' cannot be null.");
+            this.vadFactory = null;
+            return this;
+        }
+
+        /**
+         * Configures a factory creating a fresh {@link LocalVoiceActivityDetector} per opened session. When omitted,
+         * the core SDK uses {@link com.azure.ai.agents.AdaptiveEnergyVoiceActivityDetector} by default.
+         *
+         * @param detectorFactory Factory producing a voice activity detector for each session.
+         * @return This builder.
+         */
+        public Builder voiceActivityDetector(Supplier<LocalVoiceActivityDetector> detectorFactory) {
+            this.vadFactory = Objects.requireNonNull(detectorFactory, "'detectorFactory' cannot be null.");
+            this.sharedVad = null;
+            return this;
+        }
+
+        /**
          * Registers a client-side tool once for both online and offline turns.
          *
          * @param tool Tool schema definition.
@@ -363,6 +394,8 @@ public final class AndroidHybridVoiceAgent implements AutoCloseable {
             final Function<LocalModelManifest, LocalIntentModel> intentFactoryRef = intentModelFactory;
             final LocalReplyFormatter formatterRef = replyFormatter;
             final Function<String, String> localeSelectorRef = ttsLocaleSelector;
+            final LocalVoiceActivityDetector sharedVadRef = sharedVad;
+            final Supplier<LocalVoiceActivityDetector> vadFactoryRef = vadFactory;
             final ExecutorService ownedRef = ownedExecutor;
 
             CompletableFuture<HybridVoiceAgentClient> clientFuture = CompletableFuture.supplyAsync(() -> {
@@ -376,6 +409,11 @@ public final class AndroidHybridVoiceAgent implements AutoCloseable {
                     OfflineEngine engine = buildManifestOfflineEngine(modelsDirRef, keysRef, explicitIntentRef,
                         intentFactoryRef, formatterRef, localeSelectorRef);
                     clientBuilder.offline(engine);
+                }
+                if (sharedVadRef != null) {
+                    clientBuilder.voiceActivityDetector(sharedVadRef);
+                } else if (vadFactoryRef != null) {
+                    clientBuilder.voiceActivityDetector(vadFactoryRef);
                 }
                 for (RegisteredTool tool : toolsCopy) {
                     clientBuilder.registerTool(tool.definition, tool.handler);
