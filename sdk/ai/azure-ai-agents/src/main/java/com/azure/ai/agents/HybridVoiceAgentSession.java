@@ -113,6 +113,15 @@ public final class HybridVoiceAgentSession implements AutoCloseable {
     }
 
     /**
+     * Indicates whether this session is still open and able to accept turns.
+     *
+     * @return {@code true} while open.
+     */
+    public boolean isOpen() {
+        return !closed;
+    }
+
+    /**
      * Updates connectivity state for a {@link Mode#HYBRID} session, for example from OS connectivity callbacks
      * or a simulated tunnel drop. When set to {@code false}, any open cloud session is closed so subsequent turns
      * route locally. When restored to {@code true}, the next turn opens a fresh cloud session seeded with the
@@ -423,8 +432,11 @@ public final class HybridVoiceAgentSession implements AutoCloseable {
                     cloudError));
             }
             LOGGER.warning("Cloud voice turn failed before tool execution; failing over locally.", cloudError);
-            listener.onRouteChanged(Mode.OFFLINE,
-                "Cloud voice disconnected before tool execution; failed over to local engine.");
+            String reasonDetail = cloudError.getMessage();
+            String reason = (reasonDetail != null && !reasonDetail.trim().isEmpty())
+                ? "Cloud voice unavailable (" + reasonDetail.trim() + "); failed over to local engine."
+                : "Cloud voice unavailable; failed over to local engine.";
+            listener.onRouteChanged(Mode.OFFLINE, reason);
             return processOffline(BinaryData.fromBytes(pcm), listener);
         }
     }
@@ -479,6 +491,15 @@ public final class HybridVoiceAgentSession implements AutoCloseable {
     private CloudTurnChannel ensureCloudChannel() {
         synchronized (cloudLock) {
             ensureOpen();
+            if (cloud != null && !cloud.isOpen()) {
+                try {
+                    cloud.close();
+                } catch (RuntimeException ignored) {
+                    // Best-effort cleanup before reconnecting closed idle cloud channel.
+                }
+                cloud = null;
+                needsCloudSeed = true;
+            }
             if (cloud == null) {
                 cloud = cloudFactory.apply(this::executeOnlineTool);
             }

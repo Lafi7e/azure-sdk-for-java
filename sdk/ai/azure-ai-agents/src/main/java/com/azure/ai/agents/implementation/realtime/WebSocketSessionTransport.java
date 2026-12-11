@@ -279,6 +279,7 @@ public final class WebSocketSessionTransport implements AutoCloseable {
         OkHttpClient.Builder builder = new OkHttpClient.Builder();
         builder.connectTimeout(options.getHandshakeTimeout().toMillis(), TimeUnit.MILLISECONDS)
             .readTimeout(0, TimeUnit.MILLISECONDS)
+            .pingInterval(15, TimeUnit.SECONDS)
             .followRedirects(false);
         ProxyOptions proxyOptions = configuration.getProxyOptions();
         if (proxyOptions != null) {

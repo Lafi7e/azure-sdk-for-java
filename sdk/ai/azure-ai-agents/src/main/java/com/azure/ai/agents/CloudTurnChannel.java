@@ -12,6 +12,10 @@ import com.azure.core.util.BinaryData;
 interface CloudTurnChannel extends AutoCloseable {
     BinaryData process(byte[] audio, TurnListener listener, String seedContext);
 
+    default boolean isOpen() {
+        return true;
+    }
+
     @Override
     void close();
 }
